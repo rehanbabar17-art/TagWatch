@@ -187,7 +187,10 @@ def _get_b2_config() -> dict[str, str] | None:
 
 def _assert_b2_url(raw_url: str) -> str:
     parsed = urllib.parse.urlparse(raw_url)
-    if parsed.scheme != "https" or not (parsed.hostname or "").endswith(".backblazeb2.com"):
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host.endswith(
+        (".backblazeb2.com", ".backblaze.com")
+    ):
         raise RuntimeError("Unexpected Backblaze B2 endpoint URL.")
     return raw_url
 
