@@ -35,6 +35,11 @@ DEFAULT_B2_OBJECT_KEY = "tagwatch/latest.json"
 DEFAULT_MAX_HISTORY = 500
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 DEFAULT_NTFY_MIN_DISTANCE_METERS = 10.0
+DEFAULT_B2_MAX_RETRIES = 3
+DEFAULT_B2_BASE_TIMEOUT_SECONDS = 15.0
+DEFAULT_B2_TIMEOUT_STEP_SECONDS = 10.0
+DEFAULT_B2_BACKOFF_SECONDS = 2.0
+RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 PKT_TZ = dt.timezone(dt.timedelta(hours=5), name="PKT")
 
 
@@ -349,19 +354,133 @@ def _send_ntfy_alert(
         raise RuntimeError(f"ntfy notification failed (HTTP {exc.code}).") from None
 
 
+def _get_b2_retry_settings() -> dict[str, float | int]:
+    try:
+        max_retries = int(
+            os.environ.get("B2_MAX_RETRIES", str(DEFAULT_B2_MAX_RETRIES))
+            or DEFAULT_B2_MAX_RETRIES
+        )
+    except ValueError:
+        max_retries = DEFAULT_B2_MAX_RETRIES
+    try:
+        base_timeout = float(
+            os.environ.get(
+                "B2_BASE_TIMEOUT_SECONDS", str(DEFAULT_B2_BASE_TIMEOUT_SECONDS)
+            )
+            or DEFAULT_B2_BASE_TIMEOUT_SECONDS
+        )
+    except ValueError:
+        base_timeout = DEFAULT_B2_BASE_TIMEOUT_SECONDS
+    try:
+        timeout_step = float(
+            os.environ.get(
+                "B2_TIMEOUT_STEP_SECONDS", str(DEFAULT_B2_TIMEOUT_STEP_SECONDS)
+            )
+            or DEFAULT_B2_TIMEOUT_STEP_SECONDS
+        )
+    except ValueError:
+        timeout_step = DEFAULT_B2_TIMEOUT_STEP_SECONDS
+    try:
+        backoff_base = float(
+            os.environ.get("B2_BACKOFF_SECONDS", str(DEFAULT_B2_BACKOFF_SECONDS))
+            or DEFAULT_B2_BACKOFF_SECONDS
+        )
+    except ValueError:
+        backoff_base = DEFAULT_B2_BACKOFF_SECONDS
+    return {
+        "max_retries": max(0, max_retries),
+        "base_timeout": max(5.0, base_timeout),
+        "timeout_step": max(0.0, timeout_step),
+        "backoff_base": max(0.0, backoff_base),
+    }
+
+
+def _b2_request_with_retry(
+    operation: str,
+    make_request: Any,
+    settings: dict[str, float | int],
+    *,
+    allow_404: bool = False,
+) -> tuple[int, bytes]:
+    max_retries = int(settings["max_retries"])
+    base_timeout = float(settings["base_timeout"])
+    timeout_step = float(settings["timeout_step"])
+    backoff_base = float(settings["backoff_base"])
+
+    for attempt in range(max_retries + 1):
+        timeout_s = base_timeout + (attempt * timeout_step)
+        try:
+            req = make_request()
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                status = int(resp.status)
+                body = resp.read()
+                if status in RETRYABLE_HTTP_CODES:
+                    raise urllib.error.HTTPError(
+                        req.full_url, status, "Retryable HTTP status", resp.headers, None
+                    )
+                return status, body
+        except urllib.error.HTTPError as exc:
+            if allow_404 and exc.code == 404:
+                return 404, b""
+            retryable = exc.code in RETRYABLE_HTTP_CODES
+            if not retryable or attempt >= max_retries:
+                raise RuntimeError(
+                    f"Backblaze B2 {operation} failed (HTTP {exc.code})."
+                ) from None
+            delay_s = backoff_base * (2**attempt)
+            next_timeout_s = base_timeout + ((attempt + 1) * timeout_step)
+            print(
+                f"[track_tag] Backblaze B2 {operation} returned HTTP {exc.code}; "
+                f"retry {attempt + 1}/{max_retries} in {delay_s:.1f}s "
+                f"(next timeout {next_timeout_s:.0f}s)..."
+            )
+            if delay_s > 0:
+                time.sleep(delay_s)
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            if attempt >= max_retries:
+                reason = (
+                    "timed out"
+                    if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+                    else type(exc).__name__
+                )
+                raise RuntimeError(
+                    f"Backblaze B2 {operation} failed after {max_retries + 1} attempts ({reason})."
+                ) from None
+            delay_s = backoff_base * (2**attempt)
+            next_timeout_s = base_timeout + ((attempt + 1) * timeout_step)
+            reason = (
+                "timed out"
+                if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+                else type(exc).__name__
+            )
+            print(
+                f"[track_tag] Backblaze B2 {operation} {reason}; "
+                f"retry {attempt + 1}/{max_retries} in {delay_s:.1f}s "
+                f"(next timeout {next_timeout_s:.0f}s)..."
+            )
+            if delay_s > 0:
+                time.sleep(delay_s)
+
+    raise RuntimeError(f"Backblaze B2 {operation} failed after retries.")
+
+
 def _save_to_b2(
     device_name: str, reports: list[dict[str, Any]], config: dict[str, str]
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    retry_settings = _get_b2_retry_settings()
     creds = base64.b64encode(f"{config['key_id']}:{config['app_key']}".encode("utf-8")).decode(
         "ascii"
     )
-    auth_req = urllib.request.Request(
-        "https://api.backblazeb2.com/b2api/v3/b2_authorize_account",
-        method="GET",
-        headers={"Authorization": f"Basic {creds}"},
+    _, auth_body = _b2_request_with_retry(
+        "auth",
+        lambda: urllib.request.Request(
+            "https://api.backblazeb2.com/b2api/v3/b2_authorize_account",
+            method="GET",
+            headers={"Authorization": f"Basic {creds}"},
+        ),
+        retry_settings,
     )
-    with urllib.request.urlopen(auth_req, timeout=15) as resp:
-        auth_data = json.loads(resp.read().decode("utf-8"))
+    auth_data = json.loads(auth_body.decode("utf-8"))
 
     auth_token = auth_data["authorizationToken"]
     storage_api = auth_data.get("apiInfo", {}).get("storageApi", {})
@@ -376,23 +495,25 @@ def _save_to_b2(
     )
 
     existing_history: list[dict[str, Any]] = []
-    try:
-        dl_req = urllib.request.Request(
+    dl_status, dl_body = _b2_request_with_retry(
+        "download",
+        lambda: urllib.request.Request(
             file_url, method="GET", headers={"Authorization": auth_token}
-        )
-        with urllib.request.urlopen(dl_req, timeout=15) as resp:
-            existing_payload = json.loads(resp.read().decode("utf-8"))
+        ),
+        retry_settings,
+        allow_404=True,
+    )
+    if dl_status != 404 and dl_body:
+        try:
+            existing_payload = json.loads(dl_body.decode("utf-8"))
             if isinstance(existing_payload, dict) and isinstance(
                 existing_payload.get("history"), list
             ):
                 existing_history = [
                     item for item in existing_payload["history"] if isinstance(item, dict)
                 ]
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise RuntimeError(f"Backblaze B2 download failed (HTTP {exc.code}).") from None
-    except (json.JSONDecodeError, ValueError):
-        existing_history = []
+        except (json.JSONDecodeError, ValueError):
+            existing_history = []
 
     prev_geo = _newest_geo(existing_history)
 
@@ -420,34 +541,71 @@ def _save_to_b2(
     body_bytes = json.dumps(payload, indent=2).encode("utf-8")
     sha1_hex = hashlib.sha1(body_bytes).hexdigest()
 
-    upload_url_req = urllib.request.Request(
-        f"{api_url}/b2api/v3/b2_get_upload_url",
-        method="POST",
-        data=json.dumps({"bucketId": config["bucket_id"]}).encode("utf-8"),
-        headers={
-            "Authorization": auth_token,
-            "Content-Type": "application/json",
-        },
-    )
-    with urllib.request.urlopen(upload_url_req, timeout=15) as resp:
-        upload_meta = json.loads(resp.read().decode("utf-8"))
+    max_retries = int(retry_settings["max_retries"])
+    base_timeout = float(retry_settings["base_timeout"])
+    timeout_step = float(retry_settings["timeout_step"])
+    backoff_base = float(retry_settings["backoff_base"])
 
-    upload_url = _assert_b2_url(upload_meta["uploadUrl"])
-    upload_req = urllib.request.Request(
-        upload_url,
-        method="POST",
-        data=body_bytes,
-        headers={
-            "Authorization": upload_meta["authorizationToken"],
-            "X-Bz-File-Name": encoded_key,
-            "Content-Type": "application/json; charset=utf-8",
-            "Content-Length": str(len(body_bytes)),
-            "X-Bz-Content-Sha1": sha1_hex,
-        },
-    )
-    with urllib.request.urlopen(upload_req, timeout=20) as resp:
-        if resp.status not in (200, 201):
-            raise RuntimeError(f"Backblaze B2 upload failed (HTTP {resp.status}).")
+    uploaded = False
+    for attempt in range(max_retries + 1):
+        attempt_settings = {
+            "max_retries": 0,
+            "base_timeout": base_timeout + (attempt * timeout_step),
+            "timeout_step": 0.0,
+            "backoff_base": 0.0,
+        }
+        try:
+            _, upload_url_body = _b2_request_with_retry(
+                "get upload URL",
+                lambda: urllib.request.Request(
+                    f"{api_url}/b2api/v3/b2_get_upload_url",
+                    method="POST",
+                    data=json.dumps({"bucketId": config["bucket_id"]}).encode("utf-8"),
+                    headers={
+                        "Authorization": auth_token,
+                        "Content-Type": "application/json",
+                    },
+                ),
+                attempt_settings,
+            )
+            upload_meta = json.loads(upload_url_body.decode("utf-8"))
+            upload_url = _assert_b2_url(upload_meta["uploadUrl"])
+
+            up_status, _ = _b2_request_with_retry(
+                "upload",
+                lambda: urllib.request.Request(
+                    upload_url,
+                    method="POST",
+                    data=body_bytes,
+                    headers={
+                        "Authorization": upload_meta["authorizationToken"],
+                        "X-Bz-File-Name": encoded_key,
+                        "Content-Type": "application/json; charset=utf-8",
+                        "Content-Length": str(len(body_bytes)),
+                        "X-Bz-Content-Sha1": sha1_hex,
+                    },
+                ),
+                attempt_settings,
+            )
+            if up_status not in (200, 201):
+                raise RuntimeError(f"Backblaze B2 upload failed (HTTP {up_status}).")
+            uploaded = True
+            break
+        except RuntimeError as exc:
+            if attempt >= max_retries:
+                raise
+            delay_s = backoff_base * (2**attempt)
+            next_timeout_s = base_timeout + ((attempt + 1) * timeout_step)
+            print(
+                f"[track_tag] {exc} Fetching fresh upload URL — "
+                f"retry {attempt + 1}/{max_retries} in {delay_s:.1f}s "
+                f"(next timeout {next_timeout_s:.0f}s)..."
+            )
+            if delay_s > 0:
+                time.sleep(delay_s)
+
+    if not uploaded:
+        raise RuntimeError("Backblaze B2 upload failed after retries.")
 
     latest_geo = _newest_geo(reports)
     return prev_geo, latest_geo
@@ -500,33 +658,75 @@ def main() -> None:
     print(f"[track_tag] Found {len(canonic_ids)} tracker(s).")
 
     selected_idx, device_name, canonic_id = _pick_device(canonic_ids)
-    timeout_s = int(os.environ.get("FINDMY_TIMEOUT_SECONDS", "45"))
-    print(
-        f"[track_tag] Requesting location for tracker #{selected_idx + 1} "
-        f"(timeout {timeout_s}s)..."
+    timeout_s = max(15, int(os.environ.get("FINDMY_TIMEOUT_SECONDS", "60") or "60"))
+    max_attempts = max(1, int(os.environ.get("FINDMY_MAX_ATTEMPTS", "2") or "2"))
+    fcm_ready_timeout_s = max(
+        5, int(os.environ.get("FINDMY_FCM_READY_TIMEOUT_SECONDS", "15") or "15")
     )
 
     result_proto = None
-    request_uuid = generate_random_uuid()
+    pending_uuids: set[str] = set()
+    unmatched_responses = 0
 
     def handle_location_response(response: str) -> None:
-        nonlocal result_proto
-        device_update = parse_device_update_protobuf(response)
-        if device_update.fcmMetadata.requestUuid == request_uuid:
-            print("[track_tag] Location response received. Decrypting...")
-            result_proto = device_update
+        nonlocal result_proto, unmatched_responses
+        try:
+            device_update = parse_device_update_protobuf(response)
+        except Exception as exc:
+            print(
+                f"[track_tag] Ignored malformed FCM response ({type(exc).__name__})."
+            )
+            return
+        resp_uuid = device_update.fcmMetadata.requestUuid
+        if resp_uuid in pending_uuids:
+            if result_proto is None:
+                print("[track_tag] Location response received. Decrypting...")
+                result_proto = device_update
+        else:
+            unmatched_responses += 1
 
-    fcm_token = FcmReceiver().register_for_location_updates(handle_location_response)
-    hex_payload = create_location_request(canonic_id, fcm_token, request_uuid)
-    nova_request(NOVA_ACTION_API_SCOPE, hex_payload)
+    receiver = FcmReceiver()
+    fcm_token = receiver.register_for_location_updates(handle_location_response)
 
-    deadline = time.monotonic() + timeout_s
-    while result_proto is None and time.monotonic() < deadline:
+    ready_deadline = time.monotonic() + fcm_ready_timeout_s
+    while time.monotonic() < ready_deadline and not receiver.pc.is_started():
         time.sleep(0.2)
+    if receiver.pc.is_started():
+        print("[track_tag] FCM listener connected and ready.")
+    else:
+        print(
+            f"[track_tag] FCM listener did not report ready within {fcm_ready_timeout_s}s; proceeding anyway."
+        )
+
+    for attempt in range(1, max_attempts + 1):
+        request_uuid = generate_random_uuid()
+        pending_uuids.add(request_uuid)
+        print(
+            f"[track_tag] Requesting location for tracker #{selected_idx + 1} "
+            f"(attempt {attempt}/{max_attempts}, timeout {timeout_s}s)..."
+        )
+        hex_payload = create_location_request(canonic_id, fcm_token, request_uuid)
+        nova_request(NOVA_ACTION_API_SCOPE, hex_payload)
+
+        deadline = time.monotonic() + timeout_s
+        while result_proto is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+
+        if result_proto is not None:
+            break
+
+        if attempt < max_attempts:
+            print(
+                f"[track_tag] No location report after {timeout_s}s "
+                f"(unmatched FCM packets: {unmatched_responses}); retrying..."
+            )
+            time.sleep(2)
 
     if result_proto is None:
+        state_note = "connected" if receiver.pc.is_started() else "not connected"
         raise TimeoutError(
-            f"Timed out after {timeout_s}s waiting for a location report."
+            f"Timed out after {max_attempts} attempt(s) of {timeout_s}s waiting for a location report "
+            f"(FCM listener {state_note}, unmatched packets: {unmatched_responses})."
         )
 
     reports = _extract_locations(result_proto)
