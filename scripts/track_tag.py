@@ -35,6 +35,7 @@ DEFAULT_B2_OBJECT_KEY = "tagwatch/latest.json"
 DEFAULT_MAX_HISTORY = 500
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 DEFAULT_NTFY_MIN_DISTANCE_METERS = 10.0
+PKT_TZ = dt.timezone(dt.timedelta(hours=5), name="PKT")
 
 
 def _is_truthy(value: str | None) -> bool:
@@ -269,6 +270,27 @@ def _get_ntfy_config() -> dict[str, Any] | None:
     }
 
 
+def _format_pkt_time(report: dict[str, Any]) -> str:
+    raw_ts = report.get("timestamp")
+    parsed_dt: dt.datetime | None = None
+    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+        parsed_dt = dt.datetime.fromtimestamp(float(raw_ts), tz=dt.timezone.utc)
+    else:
+        observed = report.get("observedAt")
+        if isinstance(observed, str) and observed.strip():
+            try:
+                parsed_dt = dt.datetime.fromisoformat(
+                    observed.strip().replace("Z", "+00:00")
+                )
+                if parsed_dt.tzinfo is None:
+                    parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+            except ValueError:
+                return observed.strip()
+    if parsed_dt is None:
+        return ""
+    return parsed_dt.astimezone(PKT_TZ).strftime("%d %b %Y, %I:%M:%S %p PKT")
+
+
 def _send_ntfy_alert(
     device_name: str,
     report: dict[str, Any],
@@ -281,7 +303,7 @@ def _send_ntfy_alert(
         report.get("googleMapsUrl")
         or f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
     )
-    observed = report.get("observedAt", "")
+    observed_pkt = _format_pkt_time(report)
     accuracy = report.get("accuracy")
 
     if distance_m is None:
@@ -302,8 +324,8 @@ def _send_ntfy_alert(
     ]
     if isinstance(accuracy, (int, float)) and accuracy > 0:
         lines.append(f"Accuracy: +/- {accuracy:.0f} m")
-    if observed:
-        lines.append(f"Observed (UTC): {observed}")
+    if observed_pkt:
+        lines.append(f"Observed: {observed_pkt}")
     lines.append(f"Map: {maps_url}")
 
     endpoint = f"{ntfy_cfg['server']}/{urllib.parse.quote(ntfy_cfg['topic'], safe='')}"
