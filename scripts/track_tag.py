@@ -18,6 +18,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -32,6 +33,8 @@ GFMT_DIR = REPO_ROOT / "GoogleFindMyTools"
 SECRETS_PATH = GFMT_DIR / "Auth" / "secrets.json"
 DEFAULT_B2_OBJECT_KEY = "tagwatch/latest.json"
 DEFAULT_MAX_HISTORY = 500
+DEFAULT_NTFY_SERVER = "https://ntfy.sh"
+DEFAULT_NTFY_MIN_DISTANCE_METERS = 10.0
 
 
 def _is_truthy(value: str | None) -> bool:
@@ -210,7 +213,123 @@ def _report_dedupe_key(entry: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def _save_to_b2(device_name: str, reports: list[dict[str, Any]], config: dict[str, str]) -> None:
+def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    earth_radius_m = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return earth_radius_m * c
+
+
+def _newest_geo(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    geos = [
+        e
+        for e in entries
+        if isinstance(e, dict)
+        and e.get("type") == "geo"
+        and isinstance(e.get("latitude"), (int, float))
+        and isinstance(e.get("longitude"), (int, float))
+    ]
+    if not geos:
+        return None
+    geos.sort(key=lambda r: int(r.get("timestamp", 0) or 0), reverse=True)
+    return geos[0]
+
+
+def _get_ntfy_config() -> dict[str, Any] | None:
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    if not topic or topic == "REPLACE_ME":
+        return None
+    server = (
+        os.environ.get("NTFY_SERVER", DEFAULT_NTFY_SERVER).strip().rstrip("/")
+        or DEFAULT_NTFY_SERVER
+    )
+    parsed = urllib.parse.urlparse(server)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise RuntimeError("NTFY_SERVER must be a valid https:// URL.")
+    try:
+        min_distance = float(
+            os.environ.get(
+                "NTFY_MIN_DISTANCE_METERS", str(DEFAULT_NTFY_MIN_DISTANCE_METERS)
+            )
+            or DEFAULT_NTFY_MIN_DISTANCE_METERS
+        )
+    except ValueError:
+        min_distance = DEFAULT_NTFY_MIN_DISTANCE_METERS
+    return {
+        "server": server,
+        "topic": topic,
+        "min_distance_m": max(0.0, min_distance),
+    }
+
+
+def _send_ntfy_alert(
+    device_name: str,
+    report: dict[str, Any],
+    distance_m: float | None,
+    ntfy_cfg: dict[str, Any],
+) -> None:
+    lat = float(report["latitude"])
+    lon = float(report["longitude"])
+    maps_url = (
+        report.get("googleMapsUrl")
+        or f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+    )
+    observed = report.get("observedAt", "")
+    accuracy = report.get("accuracy")
+
+    if distance_m is None:
+        title = "TagWatch: Initial Location"
+        headline = f"{device_name} — initial tracked location"
+    else:
+        moved_label = (
+            f"{distance_m / 1000.0:.2f} km"
+            if distance_m >= 1000.0
+            else f"{distance_m:.0f} m"
+        )
+        title = f"TagWatch: Moved {moved_label}"
+        headline = f"{device_name} moved {moved_label} from its previous spot."
+
+    lines = [
+        headline,
+        f"Coordinates: {lat:.6f}, {lon:.6f}",
+    ]
+    if isinstance(accuracy, (int, float)) and accuracy > 0:
+        lines.append(f"Accuracy: +/- {accuracy:.0f} m")
+    if observed:
+        lines.append(f"Observed (UTC): {observed}")
+    lines.append(f"Map: {maps_url}")
+
+    endpoint = f"{ntfy_cfg['server']}/{urllib.parse.quote(ntfy_cfg['topic'], safe='')}"
+    req = urllib.request.Request(
+        endpoint,
+        method="POST",
+        data="\n".join(lines).encode("utf-8"),
+        headers={
+            "Title": title,
+            "Priority": "default",
+            "Tags": "car,round_pushpin",
+            "Click": maps_url,
+            "Content-Type": "text/plain; charset=utf-8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status not in (200, 201, 204):
+                raise RuntimeError(f"ntfy notification failed (HTTP {resp.status}).")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"ntfy notification failed (HTTP {exc.code}).") from None
+
+
+def _save_to_b2(
+    device_name: str, reports: list[dict[str, Any]], config: dict[str, str]
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     creds = base64.b64encode(f"{config['key_id']}:{config['app_key']}".encode("utf-8")).decode(
         "ascii"
     )
@@ -252,6 +371,8 @@ def _save_to_b2(device_name: str, reports: list[dict[str, Any]], config: dict[st
             raise RuntimeError(f"Backblaze B2 download failed (HTTP {exc.code}).") from None
     except (json.JSONDecodeError, ValueError):
         existing_history = []
+
+    prev_geo = _newest_geo(existing_history)
 
     now_iso = dt.datetime.now(tz=dt.timezone.utc).isoformat()
     seen: set[tuple[Any, ...]] = set()
@@ -305,6 +426,9 @@ def _save_to_b2(device_name: str, reports: list[dict[str, Any]], config: dict[st
     with urllib.request.urlopen(upload_req, timeout=20) as resp:
         if resp.status not in (200, 201):
             raise RuntimeError(f"Backblaze B2 upload failed (HTTP {resp.status}).")
+
+    latest_geo = _newest_geo(reports)
+    return prev_geo, latest_geo
 
 
 def _print_local_reports(device_name: str, reports: list[dict[str, Any]]) -> None:
@@ -392,8 +516,37 @@ def main() -> None:
 
     b2_config = _get_b2_config()
     if b2_config:
-        _save_to_b2(device_name, reports, b2_config)
+        prev_geo, latest_geo = _save_to_b2(device_name, reports, b2_config)
         print("[track_tag] Saved latest location privately to Backblaze B2.")
+
+        ntfy_cfg = _get_ntfy_config()
+        if ntfy_cfg and latest_geo:
+            threshold_m = ntfy_cfg["min_distance_m"]
+            if prev_geo is None:
+                _send_ntfy_alert(device_name, latest_geo, None, ntfy_cfg)
+                print("[track_tag] Initial location alert sent via ntfy.")
+            elif int(latest_geo.get("timestamp", 0) or 0) < int(
+                prev_geo.get("timestamp", 0) or 0
+            ):
+                print(
+                    "[track_tag] Received older report than previous; ntfy notification skipped."
+                )
+            else:
+                distance_m = _haversine_meters(
+                    float(prev_geo["latitude"]),
+                    float(prev_geo["longitude"]),
+                    float(latest_geo["latitude"]),
+                    float(latest_geo["longitude"]),
+                )
+                if distance_m > threshold_m:
+                    _send_ntfy_alert(device_name, latest_geo, distance_m, ntfy_cfg)
+                    print(
+                        f"[track_tag] Movement alert sent via ntfy (exceeded {threshold_m:.0f}m threshold)."
+                    )
+                else:
+                    print(
+                        f"[track_tag] Movement within {threshold_m:.0f}m threshold; ntfy notification skipped."
+                    )
 
     if print_locations:
         _print_local_reports(device_name, reports)

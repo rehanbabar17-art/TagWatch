@@ -53,6 +53,9 @@ jobs:
           B2_BUCKET_ID: ${{ secrets.B2_BUCKET_ID || '' }}
           B2_BUCKET_NAME: ${{ secrets.B2_BUCKET_NAME || '' }}
           B2_TAGWATCH_OBJECT_KEY: ${{ secrets.B2_TAGWATCH_OBJECT_KEY || 'tagwatch/latest.json' }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || '' }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER || 'https://ntfy.sh' }}
+          NTFY_MIN_DISTANCE_METERS: '10'
         run: python scripts/track_tag.py
 
       - name: Remove temporary secrets file
