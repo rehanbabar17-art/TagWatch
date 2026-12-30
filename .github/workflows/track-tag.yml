@@ -47,12 +47,18 @@ jobs:
           FINDMY_CANONIC_ID: ${{ secrets.FINDMY_CANONIC_ID || '' }}
           FINDMY_SKIP_IF_UNCONFIGURED: 'true'
           FINDMY_PRINT_LOCATIONS: 'false'
-          FINDMY_TIMEOUT_SECONDS: '45'
+          FINDMY_TIMEOUT_SECONDS: '60'
+          FINDMY_MAX_ATTEMPTS: '2'
+          FINDMY_FCM_READY_TIMEOUT_SECONDS: '15'
           B2_KEY_ID: ${{ secrets.B2_KEY_ID || '' }}
           B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY || '' }}
           B2_BUCKET_ID: ${{ secrets.B2_BUCKET_ID || '' }}
           B2_BUCKET_NAME: ${{ secrets.B2_BUCKET_NAME || '' }}
           B2_TAGWATCH_OBJECT_KEY: ${{ secrets.B2_TAGWATCH_OBJECT_KEY || 'tagwatch/latest.json' }}
+          B2_MAX_RETRIES: '3'
+          B2_BASE_TIMEOUT_SECONDS: '15'
+          B2_TIMEOUT_STEP_SECONDS: '10'
+          B2_BACKOFF_SECONDS: '2'
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || '' }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER || 'https://ntfy.sh' }}
           NTFY_MIN_DISTANCE_METERS: '10'
