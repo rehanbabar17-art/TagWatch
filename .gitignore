@@ -1,0 +1,15 @@
+# Local secrets & credentials (never commit)
+.env*
+!.env.example
+GoogleFindMyTools/Auth/secrets.json
+**/Auth/secrets.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editors
+.DS_Store
+*.log
